@@ -6,6 +6,30 @@ from pydantic import BaseModel
 from enum import Enum
 import logging
 import os
+from urllib.parse import urlparse
+
+# Configure logging
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+
+
+class ZyteAPIError(Exception):
+    """Base exception for Zyte API errors."""
+    pass
+
+
+class InvalidExtractFromError(ZyteAPIError):
+    """Raised when an invalid extract_from value is provided."""
+    pass
+
+
+class InvalidURLError(ZyteAPIError):
+    """Raised when an invalid URL is provided."""
+    pass
+
 
 class ExtractFrom(str, Enum):
     """Extraction source options for Zyte API."""
@@ -99,22 +123,58 @@ class ZyteAPIResponse(BaseModel):
 
 class ZyteAPIClient:
     def __init__(self, api_key: str, timeout: int = 60):
+        if not api_key:
+            raise ValueError("API key cannot be empty")
         self.api_key = api_key
         self.base_url = "https://api.zyte.com/v1/extract"
         self.timeout = timeout
         self.session = requests.Session()
+        # Set default headers
+        self.session.headers.update({
+            "Content-Type": "application/json",
+        })
+
+    def _validate_url(self, url: str) -> None:
+        """Validate URL format."""
+        try:
+            result = urlparse(url)
+            if not all([result.scheme, result.netloc]):
+                raise InvalidURLError(f"Invalid URL format: {url}")
+            if result.scheme not in ("http", "https"):
+                raise InvalidURLError(f"URL must use http or https scheme: {url}")
+        except Exception as e:
+            if isinstance(e, InvalidURLError):
+                raise
+            raise InvalidURLError(f"Invalid URL: {url}") from e
 
     def _make_request(self, payload: Dict[str, Any]) -> ZyteAPIResponse:
-        logging.info(f"Making request to {self.base_url} for URL: {payload.get('url', 'unknown')}")
-        response = self.session.post(
-            self.base_url,
-            auth=(self.api_key, ""),
-            json=payload,
-            timeout=self.timeout
-        )
-        logging.info(f"Response status: {response.status_code}")
-        response.raise_for_status()
-        return ZyteAPIResponse(**response.json())
+        url = payload.get('url', 'unknown')
+        logger.info(f"Making request to {self.base_url} for URL: {url}")
+        try:
+            response = self.session.post(
+                self.base_url,
+                auth=(self.api_key, ""),
+                json=payload,
+                timeout=self.timeout
+            )
+            logger.info(f"Response status: {response.status_code}")
+            response.raise_for_status()
+            return ZyteAPIResponse(**response.json())
+        except requests.exceptions.HTTPError as e:
+            error_msg = f"HTTP error {response.status_code}"
+            try:
+                error_detail = response.json()
+                error_msg += f": {error_detail}"
+            except Exception:
+                error_msg += f": {response.text[:200]}"
+            logger.error(f"Request failed for URL {url}: {error_msg}")
+            raise ZyteAPIError(error_msg) from e
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Request exception for URL {url}: {str(e)}")
+            raise ZyteAPIError(f"Request failed: {str(e)}") from e
+        except Exception as e:
+            logger.error(f"Unexpected error for URL {url}: {str(e)}")
+            raise ZyteAPIError(f"Unexpected error: {str(e)}") from e
 
     def _add_extract_from_option(
         self,
@@ -127,37 +187,53 @@ class ZyteAPIClient:
             payload[options_key] = {"extractFrom": extract_from.value}
         return payload
 
+    def _extract_with_options(
+        self,
+        url: str,
+        extract_type: str,
+        options_key: str,
+        extract_from: Optional[ExtractFrom],
+        response_attr: str,
+        response_model: BaseModel
+    ) -> BaseModel:
+        """Generic extraction method to reduce code duplication."""
+        self._validate_url(url)
+        payload: Dict[str, Any] = {
+            "url": url,
+            extract_type: True,
+        }
+        self._add_extract_from_option(payload, options_key, extract_from)
+        response = self._make_request(payload)
+        result = getattr(response, response_attr, None)
+        return result or response_model()
+
     def extract_product(
         self,
         url: str,
         extract_from: Optional[ExtractFrom] = None
     ) -> ProductResponse:
-        payload: Dict[str, Any] = {
-            "url": url,
-            "product": True,
-        }
-        self._add_extract_from_option(payload, "productOptions", extract_from)
-        response = self._make_request(payload)
-        return response.product or ProductResponse()
+        """Extract product data from a product page."""
+        return self._extract_with_options(
+            url, "product", "productOptions", extract_from, "product", ProductResponse
+        )
 
     def extract_article(
         self,
         url: str,
         extract_from: Optional[ExtractFrom] = None
     ) -> ArticleResponse:
-        payload: Dict[str, Any] = {
-            "url": url,
-            "article": True,
-        }
-        self._add_extract_from_option(payload, "articleOptions", extract_from)
-        response = self._make_request(payload)
-        return response.article or ArticleResponse()
+        """Extract article data from a news/blog page."""
+        return self._extract_with_options(
+            url, "article", "articleOptions", extract_from, "article", ArticleResponse
+        )
 
     def extract_article_list(
         self,
         url: str,
         extract_from: Optional[ExtractFrom] = None
     ) -> ArticleListResponse:
+        """Extract article list from an index/listing page."""
+        self._validate_url(url)
         payload: Dict[str, Any] = {
             "url": url,
             "articleList": True,
@@ -166,10 +242,14 @@ class ZyteAPIClient:
         response = self._make_request(payload)
         if response.articleList:
             articles = response.articleList.get("articles", [])
-            return ArticleListResponse(
-                articles=[ArticleListItem(**a) for a in articles] if articles else None,
-                url=response.articleList.get("url")
-            )
+            try:
+                return ArticleListResponse(
+                    articles=[ArticleListItem(**a) for a in articles] if articles else None,
+                    url=response.articleList.get("url")
+                )
+            except Exception as e:
+                logger.warning(f"Error parsing article list: {e}")
+                return ArticleListResponse()
         return ArticleListResponse()
 
     def extract_job_posting(
@@ -177,39 +257,42 @@ class ZyteAPIClient:
         url: str,
         extract_from: Optional[ExtractFrom] = None
     ) -> JobPostingResponse:
-        payload: Dict[str, Any] = {
-            "url": url,
-            "jobPosting": True,
-        }
-        self._add_extract_from_option(payload, "jobPostingOptions", extract_from)
-        response = self._make_request(payload)
-        return response.jobPosting or JobPostingResponse()
+        """Extract job posting data from a job listing page."""
+        return self._extract_with_options(
+            url, "jobPosting", "jobPostingOptions", extract_from, "jobPosting", JobPostingResponse
+        )
 
     def extract_page_content(
         self,
         url: str,
         extract_from: Optional[ExtractFrom] = None
     ) -> PageContentResponse:
-        payload: Dict[str, Any] = {
-            "url": url,
-            "pageContent": True,
-        }
-        self._add_extract_from_option(payload, "pageContentOptions", extract_from)
-        response = self._make_request(payload)
-        return response.pageContent or PageContentResponse()
+        """Extract clean page content from any web page."""
+        return self._extract_with_options(
+            url, "pageContent", "pageContentOptions", extract_from, "pageContent", PageContentResponse
+        )
 
     def extract_html(self, url: str) -> HTMLResponse:
+        """Extract raw static HTML from a page."""
+        self._validate_url(url)
         payload = {
             "url": url,
             "httpResponseBody": True,
         }
         response = self._make_request(payload)
         if response.httpResponseBody:
-            http_response_body = b64decode(response.httpResponseBody)
-            return HTMLResponse(html=http_response_body.decode("utf-8"))
+            try:
+                http_response_body = b64decode(response.httpResponseBody)
+                html = http_response_body.decode("utf-8")
+                return HTMLResponse(html=html)
+            except Exception as e:
+                logger.error(f"Error decoding HTML response: {e}")
+                raise ZyteAPIError(f"Failed to decode HTML response: {str(e)}") from e
         return HTMLResponse(html="")
 
     def extract_browser_html(self, url: str) -> HTMLResponse:
+        """Extract HTML after browser rendering (includes JavaScript execution)."""
+        self._validate_url(url)
         payload = {
             "url": url,
             "browserHtml": True,
@@ -221,13 +304,29 @@ mcp = FastMCP("zyte-mcp-server")
 zyte_client: Optional[ZyteAPIClient] = None
 
 def get_client() -> ZyteAPIClient:
+    """Get or create the Zyte API client instance."""
     global zyte_client
     if zyte_client is None:
         api_key = os.getenv("ZYTE_API_KEY")
-        if api_key is None:
-            raise Exception("ZYTE_API_KEY environment variable is not set")
-        zyte_client = ZyteAPIClient(api_key)
+        if not api_key:
+            raise ValueError("ZYTE_API_KEY environment variable is not set")
+        timeout = int(os.getenv("ZYTE_TIMEOUT", "60"))
+        zyte_client = ZyteAPIClient(api_key, timeout=timeout)
     return zyte_client
+
+
+def _parse_extract_from(extract_from: Optional[str]) -> Optional[ExtractFrom]:
+    """Parse and validate extract_from parameter."""
+    if not extract_from:
+        return None
+    try:
+        return ExtractFrom(extract_from)
+    except ValueError:
+        valid_options = [e.value for e in ExtractFrom]
+        raise InvalidExtractFromError(
+            f"Invalid extract_from value: {extract_from}. "
+            f"Valid options are: {', '.join(valid_options)}"
+        )
 
 @mcp.tool
 def extract_product(
@@ -245,9 +344,13 @@ def extract_product(
             - "browserHtmlOnly": Better for JavaScript-heavy pages.
             - "browserHtml": Uses browser rendering with visual features (default).
     """
-    ef = ExtractFrom(extract_from) if extract_from else None
-    response = get_client().extract_product(url, extract_from=ef)
-    return response.model_dump()
+    try:
+        ef = _parse_extract_from(extract_from)
+        response = get_client().extract_product(url, extract_from=ef)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError, InvalidExtractFromError) as e:
+        logger.error(f"Error in extract_product: {e}")
+        raise
 
 
 @mcp.tool
@@ -266,9 +369,13 @@ def extract_article(
             - "browserHtmlOnly": Better for JavaScript-heavy pages.
             - "browserHtml": Uses browser rendering with visual features (default).
     """
-    ef = ExtractFrom(extract_from) if extract_from else None
-    response = get_client().extract_article(url, extract_from=ef)
-    return response.model_dump()
+    try:
+        ef = _parse_extract_from(extract_from)
+        response = get_client().extract_article(url, extract_from=ef)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError, InvalidExtractFromError) as e:
+        logger.error(f"Error in extract_article: {e}")
+        raise
 
 
 @mcp.tool
@@ -287,9 +394,13 @@ def extract_article_list(
             - "browserHtmlOnly": Better for JavaScript-heavy pages.
             - "browserHtml": Uses browser rendering with visual features (default).
     """
-    ef = ExtractFrom(extract_from) if extract_from else None
-    response = get_client().extract_article_list(url, extract_from=ef)
-    return response.model_dump()
+    try:
+        ef = _parse_extract_from(extract_from)
+        response = get_client().extract_article_list(url, extract_from=ef)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError, InvalidExtractFromError) as e:
+        logger.error(f"Error in extract_article_list: {e}")
+        raise
 
 
 @mcp.tool
@@ -308,9 +419,13 @@ def extract_job_posting(
             - "browserHtmlOnly": Better for JavaScript-heavy pages.
             - "browserHtml": Uses browser rendering with visual features (default).
     """
-    ef = ExtractFrom(extract_from) if extract_from else None
-    response = get_client().extract_job_posting(url, extract_from=ef)
-    return response.model_dump()
+    try:
+        ef = _parse_extract_from(extract_from)
+        response = get_client().extract_job_posting(url, extract_from=ef)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError, InvalidExtractFromError) as e:
+        logger.error(f"Error in extract_job_posting: {e}")
+        raise
 
 
 @mcp.tool
@@ -330,9 +445,13 @@ def extract_page_content(
             - "browserHtmlOnly": Better for JavaScript-heavy pages.
             - "browserHtml": Uses browser rendering with visual features (default).
     """
-    ef = ExtractFrom(extract_from) if extract_from else None
-    response = get_client().extract_page_content(url, extract_from=ef)
-    return response.model_dump()
+    try:
+        ef = _parse_extract_from(extract_from)
+        response = get_client().extract_page_content(url, extract_from=ef)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError, InvalidExtractFromError) as e:
+        logger.error(f"Error in extract_page_content: {e}")
+        raise
 
 
 @mcp.tool
@@ -342,8 +461,12 @@ def extract_html(url: str) -> dict:
     Use this for simple websites or when you need the source code before JavaScript runs.
     This is faster and cheaper than browser rendering.
     """
-    response = get_client().extract_html(url)
-    return response.model_dump()
+    try:
+        response = get_client().extract_html(url)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError) as e:
+        logger.error(f"Error in extract_html: {e}")
+        raise
 
 
 @mcp.tool
@@ -353,8 +476,12 @@ def extract_html_with_browser(url: str) -> dict:
     including content generated by JavaScript. Use this for dynamic, complex websites
     that rely heavily on client-side rendering.
     """
-    response = get_client().extract_browser_html(url)
-    return response.model_dump()
+    try:
+        response = get_client().extract_browser_html(url)
+        return response.model_dump()
+    except (ZyteAPIError, InvalidURLError) as e:
+        logger.error(f"Error in extract_html_with_browser: {e}")
+        raise
 
 def main():
     mcp.run()
