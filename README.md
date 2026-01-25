@@ -16,6 +16,7 @@ An MCP server for extracting structured data and HTML from web pages using [Zyte
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `ZYTE_API_KEY` | Yes | Zyte API key. Get it from [Zyte Dashboard](https://app.zyte.com/) |
+| `ZYTE_TIMEOUT` | No | Request timeout in seconds (default: 60) |
 
 ## Setup
 

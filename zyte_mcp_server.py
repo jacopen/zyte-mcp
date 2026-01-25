@@ -10,10 +10,16 @@ from urllib.parse import urlparse
 
 # Configure logging
 logger = logging.getLogger(__name__)
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+
+def _configure_logging() -> None:
+    """Configure logging only when no handlers are already set."""
+    root_logger = logging.getLogger()
+    if root_logger.handlers:
+        return
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    )
 
 
 class ZyteAPIError(Exception):
@@ -283,7 +289,7 @@ class ZyteAPIClient:
         if response.httpResponseBody:
             try:
                 http_response_body = b64decode(response.httpResponseBody)
-                html = http_response_body.decode("utf-8")
+                html = http_response_body.decode("utf-8", errors="replace")
                 return HTMLResponse(html=html)
             except Exception as e:
                 logger.error(f"Error decoding HTML response: {e}")
@@ -307,10 +313,33 @@ def get_client() -> ZyteAPIClient:
     """Get or create the Zyte API client instance."""
     global zyte_client
     if zyte_client is None:
+        _configure_logging()
         api_key = os.getenv("ZYTE_API_KEY")
         if not api_key:
-            raise ValueError("ZYTE_API_KEY environment variable is not set")
-        timeout = int(os.getenv("ZYTE_TIMEOUT", "60"))
+            raise ZyteAPIError(
+                "ZYTE_API_KEY environment variable is not set. "
+                "Set it before starting the MCP server."
+            )
+        timeout_raw = os.getenv("ZYTE_TIMEOUT", "60")
+        try:
+            timeout = int(timeout_raw)
+            if timeout <= 0:
+                logger.warning(
+                    "ZYTE_TIMEOUT must be positive (got %d); falling back to 60 seconds.",
+                    timeout
+                )
+                timeout = 60
+            elif timeout > 300:  # 5 minutes max
+                logger.warning(
+                    "ZYTE_TIMEOUT is very large (%d seconds); consider using a value <= 300.",
+                    timeout
+                )
+        except ValueError:
+            logger.warning(
+                "Invalid ZYTE_TIMEOUT value '%s'; falling back to 60 seconds.",
+                timeout_raw
+            )
+            timeout = 60
         zyte_client = ZyteAPIClient(api_key, timeout=timeout)
     return zyte_client
 
@@ -484,6 +513,7 @@ def extract_html_with_browser(url: str) -> dict:
         raise
 
 def main():
+    _configure_logging()
     mcp.run()
 
 if __name__ == "__main__":
