@@ -545,7 +545,28 @@ def extract_html_with_browser(url: str) -> dict:
 
 def main():
     _configure_logging()
-    mcp.run()
+    transport = os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
+    if transport == "stdio":
+        mcp.run()
+        return
+    if transport not in ("http", "streamable-http"):
+        raise SystemExit(
+            f"Unsupported MCP_TRANSPORT '{transport}'. Use 'stdio' or 'http'."
+        )
+    host = os.getenv("MCP_HOST", "127.0.0.1")
+    port_raw = os.getenv("MCP_PORT", "8000")
+    try:
+        port = int(port_raw)
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise SystemExit(f"Invalid MCP_PORT '{port_raw}'.")
+    logger.warning(
+        "Starting HTTP transport on %s:%d. This endpoint has no authentication; "
+        "do not expose it to untrusted networks.",
+        host, port
+    )
+    mcp.run(transport="http", host=host, port=port)
 
 if __name__ == "__main__":
     main()
