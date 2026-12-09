@@ -18,6 +18,10 @@ An MCP server for extracting structured data and HTML from web pages using [Zyte
 | `ZYTE_API_KEY` | Yes | Zyte API key. Get it from [Zyte Dashboard](https://app.zyte.com/) |
 | `ZYTE_TIMEOUT` | No | Request timeout in seconds (default: 60) |
 
+## Requirements
+
+- Python 3.11 or later
+
 ## Setup
 
 ### Using uvx (Recommended)
@@ -119,6 +123,14 @@ AI extraction tools (`extract_product`, `extract_article`, `extract_article_list
 | `httpResponseBody` | Uses raw HTTP response. Fast and low-cost |
 | `browserHtmlOnly` | Uses browser rendering. For JavaScript-heavy pages |
 | `browserHtml` | Uses browser rendering with visual features (default) |
+
+## Security
+
+- Dependency minimum versions exclude releases with known vulnerabilities (fastmcp, mcp, requests). Dependabot and a weekly `pip-audit` workflow keep them under watch.
+- URLs are validated before being sent to Zyte API: only `http`/`https`, max 2048 characters, no whitespace/control characters, and no embedded credentials (`user:pass@host`).
+- Logs record only `scheme://host/path`; query strings and fragments, which often carry tokens, are not logged.
+- The API key is never written to logs or error messages. Do not commit `.env`.
+- `ZYTE_TIMEOUT` is capped at 300 seconds.
 
 ## Links
 

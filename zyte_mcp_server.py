@@ -8,6 +8,10 @@ import logging
 import os
 from urllib.parse import urlparse
 
+MAX_URL_LENGTH = 2048
+MAX_TIMEOUT_SECONDS = 300
+MAX_ERROR_DETAIL_LENGTH = 500
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -131,56 +135,65 @@ class ZyteAPIClient:
     def __init__(self, api_key: str, timeout: int = 60):
         if not api_key:
             raise ValueError("API key cannot be empty")
-        self.api_key = api_key
         self.base_url = "https://api.zyte.com/v1/extract"
         self.timeout = timeout
         self.session = requests.Session()
+        # Keep the API key only in the session's auth, not as a plain attribute.
+        self.session.auth = (api_key, "")
         # Set default headers
         self.session.headers.update({
             "Content-Type": "application/json",
         })
 
     def _validate_url(self, url: str) -> None:
-        """Validate URL format."""
+        """Validate URL format before sending it to Zyte API."""
+        if not isinstance(url, str) or not url:
+            raise InvalidURLError("URL must be a non-empty string")
+        if len(url) > MAX_URL_LENGTH:
+            raise InvalidURLError(f"URL is too long (max {MAX_URL_LENGTH} characters)")
+        if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+            raise InvalidURLError("URL must not contain whitespace or control characters")
         try:
             result = urlparse(url)
-            if not all([result.scheme, result.netloc]):
-                raise InvalidURLError(f"Invalid URL format: {url}")
-            if result.scheme not in ("http", "https"):
-                raise InvalidURLError(f"URL must use http or https scheme: {url}")
-        except Exception as e:
-            if isinstance(e, InvalidURLError):
-                raise
-            raise InvalidURLError(f"Invalid URL: {url}") from e
+            hostname = result.hostname
+            result.port  # raises ValueError on an invalid port
+        except ValueError as e:
+            raise InvalidURLError("Invalid URL") from e
+        if result.scheme not in ("http", "https"):
+            raise InvalidURLError("URL must use http or https scheme")
+        if not hostname:
+            raise InvalidURLError("URL must include a host")
+        if result.username is not None or result.password is not None:
+            # Avoid forwarding embedded credentials to a third-party service.
+            raise InvalidURLError("URL must not contain embedded credentials")
 
     def _make_request(self, payload: Dict[str, Any]) -> ZyteAPIResponse:
-        url = payload.get('url', 'unknown')
-        logger.info(f"Making request to {self.base_url} for URL: {url}")
+        target = _redact_url(payload.get("url", ""))
+        logger.info("Requesting Zyte API for %s", target)
         try:
             response = self.session.post(
                 self.base_url,
-                auth=(self.api_key, ""),
                 json=payload,
-                timeout=self.timeout
+                timeout=self.timeout,
+                allow_redirects=False,
             )
-            logger.info(f"Response status: {response.status_code}")
-            response.raise_for_status()
-            return ZyteAPIResponse(**response.json())
-        except requests.exceptions.HTTPError as e:
-            error_msg = f"HTTP error {response.status_code}"
-            try:
-                error_detail = response.json()
-                error_msg += f": {error_detail}"
-            except Exception:
-                error_msg += f": {response.text[:200]}"
-            logger.error(f"Request failed for URL {url}: {error_msg}")
-            raise ZyteAPIError(error_msg) from e
         except requests.exceptions.RequestException as e:
-            logger.error(f"Request exception for URL {url}: {str(e)}")
-            raise ZyteAPIError(f"Request failed: {str(e)}") from e
+            logger.error("Request to Zyte API failed for %s: %s", target, type(e).__name__)
+            raise ZyteAPIError(f"Request to Zyte API failed: {type(e).__name__}") from e
+
+        logger.info("Zyte API response status: %s", response.status_code)
+        if not response.ok:
+            detail = _truncate(response.text, MAX_ERROR_DETAIL_LENGTH)
+            logger.error(
+                "Zyte API returned HTTP %s for %s: %s", response.status_code, target, detail
+            )
+            raise ZyteAPIError(f"Zyte API returned HTTP {response.status_code}: {detail}")
+
+        try:
+            return ZyteAPIResponse(**response.json())
         except Exception as e:
-            logger.error(f"Unexpected error for URL {url}: {str(e)}")
-            raise ZyteAPIError(f"Unexpected error: {str(e)}") from e
+            logger.error("Failed to parse Zyte API response for %s: %s", target, type(e).__name__)
+            raise ZyteAPIError("Failed to parse Zyte API response") from e
 
     def _add_extract_from_option(
         self,
@@ -306,6 +319,23 @@ class ZyteAPIClient:
         response = self._make_request(payload)
         return HTMLResponse(html=response.browserHtml or "")
 
+def _redact_url(url: str) -> str:
+    """Return scheme://host[:port]/path only, dropping credentials, query and fragment."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{host}{port}{parsed.path}"
+    except ValueError:
+        return "<invalid url>"
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...(truncated)"
+
+
 mcp = FastMCP("zyte-mcp-server")
 zyte_client: Optional[ZyteAPIClient] = None
 
@@ -329,11 +359,12 @@ def get_client() -> ZyteAPIClient:
                     timeout
                 )
                 timeout = 60
-            elif timeout > 300:  # 5 minutes max
+            elif timeout > MAX_TIMEOUT_SECONDS:
                 logger.warning(
-                    "ZYTE_TIMEOUT is very large (%d seconds); consider using a value <= 300.",
-                    timeout
+                    "ZYTE_TIMEOUT is too large (%d seconds); capping at %d seconds.",
+                    timeout, MAX_TIMEOUT_SECONDS
                 )
+                timeout = MAX_TIMEOUT_SECONDS
         except ValueError:
             logger.warning(
                 "Invalid ZYTE_TIMEOUT value '%s'; falling back to 60 seconds.",
