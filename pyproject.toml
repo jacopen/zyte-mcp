@@ -1,13 +1,15 @@
 [project]
 name = "zyte-mcp-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for extracting product data and HTML using Zyte API"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "fastmcp>=0.1.0",
-    "requests>=2.28.0",
+    # Minimum versions are set to exclude releases with known vulnerabilities.
+    "fastmcp>=4.1.2",
+    "mcp>=2.2.0",
+    "requests>=2.33.0",
     "pydantic>=2.0.0",
 ]
 
