@@ -16,7 +16,10 @@ An MCP server for extracting structured data and HTML from web pages using [Zyte
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `ZYTE_API_KEY` | Yes | Zyte API key. Get it from [Zyte Dashboard](https://app.zyte.com/) |
-| `ZYTE_TIMEOUT` | No | Request timeout in seconds (default: 60) |
+| `ZYTE_TIMEOUT` | No | Request timeout in seconds (default: 60, max: 300) |
+| `MCP_TRANSPORT` | No | `stdio` (default) or `http` |
+| `MCP_HOST` | No | Bind address for HTTP transport (default: `127.0.0.1`; `0.0.0.0` in the Docker image) |
+| `MCP_PORT` | No | Port for HTTP transport (default: `8000`) |
 
 ## Requirements
 
@@ -102,6 +105,46 @@ Add the following to `~/Library/Application Support/Claude/claude_desktop_config
 }
 ```
 
+### Using Docker
+
+Build the image:
+
+```bash
+docker build -t zyte-mcp .
+```
+
+**stdio (default)** — for Claude Code / Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "zyte": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "ZYTE_API_KEY", "zyte-mcp"],
+      "env": {
+        "ZYTE_API_KEY": "YOUR_API_KEY"
+      }
+    }
+  }
+}
+```
+
+`-e ZYTE_API_KEY` (without a value) passes the variable through from the client's environment, so the key does not appear in the command line.
+
+**HTTP (Streamable HTTP)** — to run as a long-lived server:
+
+```bash
+docker run -d --rm \
+  -e ZYTE_API_KEY=YOUR_API_KEY \
+  -e MCP_TRANSPORT=http \
+  -p 127.0.0.1:8000:8000 \
+  zyte-mcp
+```
+
+The MCP endpoint is `http://127.0.0.1:8000/mcp`.
+
+> **Warning:** The HTTP endpoint has no authentication, and anyone who can reach it can spend your Zyte API credits. Publish the port on `127.0.0.1` only, or put it behind an authenticating reverse proxy.
+
 ## Available Tools
 
 | Tool | Description |
@@ -131,6 +174,8 @@ AI extraction tools (`extract_product`, `extract_article`, `extract_article_list
 - Logs record only `scheme://host/path`; query strings and fragments, which often carry tokens, are not logged.
 - The API key is never written to logs or error messages. Do not commit `.env`.
 - `ZYTE_TIMEOUT` is capped at 300 seconds.
+- The Docker image runs as a non-root user (UID 10001) and contains no build tools or secrets.
+- The HTTP transport has no authentication. Do not expose it to untrusted networks.
 
 ## Links
 

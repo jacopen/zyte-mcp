@@ -29,3 +29,14 @@ jobs:
         run: python -c "import zyte_mcp_server"
       - name: Audit installed dependencies
         run: pip-audit --skip-editable
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t zyte-mcp:ci .
+      - name: Check non-root user
+        run: test "$(docker run --rm --entrypoint id zyte-mcp:ci -u)" != "0"
